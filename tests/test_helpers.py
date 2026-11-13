@@ -130,3 +130,21 @@ def test_trafilatura_quality_gate_passes_good_extraction():
 
     assert result["content"] == good_text
     assert result["title"] == "Good Title"
+
+def test_process_html_generic_empty_title_normalized():
+    """Whitespace-only or empty titles must normalise to 'Unknown', not ''."""
+    # Whitespace-only <title> — goes through BeautifulSoup fallback
+    ws_html = "<html><head><title>   </title></head><body><p>Body</p></body></html>"
+    result = process_html_generic(ws_html, 50000)
+    assert result["title"] == "Unknown", f"Expected 'Unknown' but got {result['title']!r}"
+
+    # Empty <title> tag
+    empty_html = "<html><head><title></title></head><body><p>Body</p></body></html>"
+    result = process_html_generic(empty_html, 50000)
+    assert result["title"] == "Unknown", f"Expected 'Unknown' but got {result['title']!r}"
+
+    # Trafilatura returns empty title string
+    html_with_content = "<html><head><title>Page</title></head><body><p>Content</p></body></html>"
+    with patch("main.trafilatura.bare_extraction", return_value={"text": "B" * 1000, "title": ""}):
+        result = process_html_generic(html_with_content, 50000)
+    assert result["title"] == "Unknown", f"Expected 'Unknown' but got {result['title']!r}"

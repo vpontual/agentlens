@@ -401,9 +401,25 @@ class ThreadPattern(BasePattern):
 
     async def extract(self, url: str, html: str, soup: BeautifulSoup) -> Dict[str, Any]:
         res = trafilatura.bare_extraction(html, include_comments=True)
-        if not res or not res.get("comments"): return {}
-        msgs = [Message(id=i+1, author=c.get("author", "anon"), text=c.get("text", "").strip()).model_dump() for i, c in enumerate(res.get("comments", [])[:25])]
-        return {"type": "thread", "title": res.get("title", "Thread"), "content": res.get("text", ""), "messages": msgs, "total_count": len(res.get("comments", []))}
+        if not res:
+            return {}
+        if isinstance(res, dict):
+            comments, title, text = res.get("comments", []), res.get("title", "Thread"), res.get("text", "")
+        else:
+            comments = getattr(res, "comments", None) or []
+            title = getattr(res, "title", None) or "Thread"
+            text = getattr(res, "text", "") or ""
+        if not comments:
+            return {}
+        msgs = []
+        for i, c in enumerate(comments[:25]):
+            if isinstance(c, dict):
+                author, comment_text = c.get("author", "anon"), c.get("text", "")
+            else:
+                author = getattr(c, "author", "anon") or "anon"
+                comment_text = getattr(c, "text", "") or ""
+            msgs.append(Message(id=i+1, author=author, text=comment_text.strip()).model_dump())
+        return {"type": "thread", "title": title, "content": text, "messages": msgs, "total_count": len(comments)}
 
 class DocumentationPattern(BasePattern):
     KNOWN_DOMAINS = ["docs.python.org", "developer.mozilla.org", "devdocs.io",
@@ -759,14 +775,21 @@ def detect_js_wall(html: str, res: Dict[str, Any]) -> bool:
 
 def process_html_generic(html: str, max_tokens: int) -> Dict[str, Any]:
     res = trafilatura.bare_extraction(html, include_comments=True, include_tables=True)
-    traf_text = res.get("text", "") if res else ""
+    if res:
+        traf_text = getattr(res, "text", "") or (res.get("text", "") if isinstance(res, dict) else "")
+        raw_title = getattr(res, "title", None) or (res.get("title") if isinstance(res, dict) else None)
+    else:
+        traf_text, raw_title = "", None
     if not traf_text or (len(html) > 50_000 and len(traf_text) / len(html) < 0.01):
         soup = BeautifulSoup(html, "lxml")
         for tag in soup(["script", "style", "nav", "footer"]): tag.decompose()
         main = soup.find(["main", "article"]) or soup.body or soup
         content = md(str(main), heading_style="ATX")
-        title = soup.title.string.strip() if soup.title and soup.title.string else "Unknown"
-    else: content, title = res["text"], res.get("title", "Unknown")
+        raw_title = soup.title.string.strip() if soup.title and soup.title.string else "Unknown"
+        title = raw_title or "Unknown"
+    else:
+        content = getattr(res, "text", "") or (res.get("text", "") if isinstance(res, dict) else "")
+        title = (getattr(res, "title", None) or (res.get("title") if isinstance(res, dict) else None)) or "Unknown"
     token_est, cap = estimate_tokens(content), max_tokens * 4
     return {"title": title, "content": content[:cap] + ("\n\n...[truncated]" if len(content) > cap else ""), "token_estimate": min(token_est, max_tokens), "truncated": len(content) > cap}
 
