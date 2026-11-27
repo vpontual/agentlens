@@ -261,7 +261,7 @@ class ECommercePattern(BasePattern):
             else:
                 pdata = self._extract_generic(soup, pdata)
 
-        title = soup.title.string.strip() if soup.title and soup.title.string else "Product"
+        title = soup.title.get_text(strip=True) if soup.title and soup.title.get_text(strip=True) else "Product"
         return {"type": "ecommerce", "title": title, "product": pdata}
 
     @staticmethod
@@ -445,7 +445,7 @@ class DocumentationPattern(BasePattern):
         if current_buffer: sections.append(Section(title=current_title, level=current_level, content="\n".join(current_buffer)).model_dump())
         total_sections = len(sections)
         truncated = total_sections > 50
-        title = soup.title.string.strip() if soup.title and soup.title.string else "Docs"
+        title = soup.title.get_text(strip=True) if soup.title and soup.title.get_text(strip=True) else "Docs"
         return {"type": "documentation", "title": title, "sections": sections[:50], "total_sections": total_sections, "truncated": truncated}
 
 class YoutubePattern(BasePattern):
@@ -765,7 +765,7 @@ def process_html_generic(html: str, max_tokens: int) -> Dict[str, Any]:
         for tag in soup(["script", "style", "nav", "footer"]): tag.decompose()
         main = soup.find(["main", "article"]) or soup.body or soup
         content = md(str(main), heading_style="ATX")
-        title = soup.title.string.strip() if soup.title and soup.title.string else "Unknown"
+        title = soup.title.get_text(strip=True) if soup.title and soup.title.get_text(strip=True) else "Unknown"
     else: content, title = res["text"], res.get("title", "Unknown")
     token_est, cap = estimate_tokens(content), max_tokens * 4
     return {"title": title, "content": content[:cap] + ("\n\n...[truncated]" if len(content) > cap else ""), "token_estimate": min(token_est, max_tokens), "truncated": len(content) > cap}
@@ -1065,7 +1065,7 @@ async def agent_manifest(url: str = Query(...), force_browser: bool = False):
         render_mode = "static"
 
     soup = BeautifulSoup(html, "lxml")
-    title = soup.title.string.strip() if soup.title and soup.title.string else "Unknown"
+    title = soup.title.get_text(strip=True) if soup.title and soup.title.get_text(strip=True) else "Unknown"
     interactions = map_interactions(soup, url)
 
     hint_parts = [f"Page: {title}", f"Actions: {len(interactions['actions'])}", f"Links: {len(interactions['links'])}"]
