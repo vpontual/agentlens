@@ -877,7 +877,7 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
 
     domain = parsed_url.netloc
     if "reddit.com" in domain and "old.reddit.com" not in domain:
-        url = url.replace("www.reddit.com", "old.reddit.com")
+        url = url.replace(f"://{domain}", f"://old.reddit.com", 1)
         domain = "old.reddit.com"
 
     client, render_mode, headers_dict, status_code, wall_type = app.state.client, "static", {}, 200, None
@@ -1043,7 +1043,7 @@ async def agent_manifest(url: str = Query(...), force_browser: bool = False):
 
     domain = parsed_url.netloc
     if "reddit.com" in domain and "old.reddit.com" not in domain:
-        url = url.replace("www.reddit.com", "old.reddit.com")
+        url = url.replace(f"://{domain}", f"://old.reddit.com", 1)
         domain = "old.reddit.com"
 
     cached_mode = SITE_CACHE.get_mode(domain)
