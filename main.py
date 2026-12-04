@@ -17,7 +17,10 @@ from urllib.parse import urljoin, urlparse
 import httpx
 import trafilatura
 
-from ssrf_guard import BlockedTarget, check_url
+from ssrf_guard import (
+    BlockedTarget, BrowserProxy, HostVerdicts, check_url,
+    guarded_get, guarded_get_sync, make_async_client, make_sync_client,
+)
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, PlainTextResponse
@@ -472,7 +475,7 @@ class YoutubePattern(BasePattern):
     async def _fetch_title(self, url: str) -> str:
         try:
             oembed = f"https://www.youtube.com/oembed?url={url}&format=json"
-            resp = await app.state.client.get(oembed)
+            resp = await guarded_get(app.state.client, oembed)
             if resp.status_code == 200:
                 return resp.json().get("title", "YouTube Video")
         except Exception as e:
@@ -518,7 +521,6 @@ class YoutubePattern(BasePattern):
     def _transcript_via_ytdlp(video_id: str) -> Optional[str]:
         try:
             import yt_dlp
-            import httpx as _httpx
         except Exception as e:  # pragma: no cover - dep guarded
             logger.warning(f"yt-dlp unavailable: {e}")
             return None
@@ -540,7 +542,10 @@ class YoutubePattern(BasePattern):
                 if not fmt or not fmt.get("url"):
                     continue
                 try:
-                    r = _httpx.get(fmt["url"], timeout=15, follow_redirects=True)
+                    # The caption URL comes out of a third-party page's player
+                    # data: vet it and every redirect like any other fetch.
+                    with make_sync_client(timeout=15) as caption_client:
+                        r = guarded_get_sync(caption_client, fmt["url"])
                     if r.status_code != 200 or not r.text.strip():
                         continue
                     parsed = YoutubePattern._parse_caption(r.text, fmt.get("ext", ""))
@@ -637,7 +642,8 @@ class PdfPattern(BasePattern):
         return "application/pdf" in (content_type or "").lower()
 
     async def extract(self, url: str, html: str, soup: BeautifulSoup, max_tokens: int = 2000,
-                      pdf_bytes: Optional[bytes] = None) -> Dict[str, Any]:
+                      pdf_bytes: Optional[bytes] = None,
+                      vetted: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
         try:
             import io
             from pypdf import PdfReader
@@ -648,8 +654,10 @@ class PdfPattern(BasePattern):
 
         if pdf_bytes is None:
             try:
-                resp = await app.state.client.get(url)
+                resp = await guarded_get(app.state.client, url, vetted=vetted)
                 pdf_bytes = resp.content
+            except BlockedTarget:
+                raise  # _parse_url turns it into a 403, not a soft content_error
             except Exception as e:
                 return {"type": "pdf", "title": "PDF", "content": "",
                         "content_error": f"Fetch failed: {e}", "token_estimate": 0, "truncated": False}
@@ -788,7 +796,10 @@ class BrowserPool:
             if self._browser is None:
                 from playwright.async_api import async_playwright
                 self._playwright = await async_playwright().start()
-                self._browser = await self._playwright.chromium.launch(headless=True)
+                # WebRTC would otherwise send UDP straight from the browser,
+                # around the guarded proxy every other request goes through.
+                self._browser = await self._playwright.chromium.launch(
+                    headless=True, args=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
             return self._browser
 
     async def close(self):
@@ -801,23 +812,78 @@ class BrowserPool:
                 self._playwright = None
 
 BROWSER_POOL = BrowserPool()
+BROWSER_PROXY = BrowserProxy()
 
-async def fetch_browser(url: str) -> Tuple[str, int]:
+async def fetch_browser(url: str, vetted: Optional[Dict[str, List[str]]] = None) -> Tuple[str, int]:
+    """Render `url` in headless Chromium. Raises BlockedTarget if the page
+    itself (or any hop of its redirect chain) is refused.
+
+    Two layers, one rule (ssrf_guard.HostVerdicts, one per page):
+    - page.route aborts any request whose URL the guard refuses. Playwright
+      does NOT call the handler for the target of a server-side redirect, so
+      this layer alone would let a 302 to 10.x through.
+    - every request also goes through ssrf_guard.BrowserProxy, which sees each
+      connection (redirect targets included), refuses internal hosts, and
+      connects only to the addresses vetted for that host on this page.
+    """
     t0 = time.time()
     try:
+        page_host = httpx.URL(url).raw_host.decode("ascii")
+    except Exception:
+        raise BlockedTarget("unparseable URL")
+    verdicts = HostVerdicts(page_host=page_host, vetted=vetted)
+    token, context = None, None
+
+    async def guard(route):
+        req_url = route.request.url
+        if verdicts.knows(req_url):
+            reason = verdicts.refusal(req_url)
+        else:
+            reason = await asyncio.to_thread(verdicts.refusal, req_url)
+        if reason:
+            await route.abort("blockedbyclient")
+        else:
+            await route.fallback()
+
+    try:
+        proxy_port = await BROWSER_PROXY.start()
+        token = BROWSER_PROXY.open_session(verdicts)
         browser = await BROWSER_POOL.get_browser()
-        page = await browser.new_page(user_agent=HEADERS["User-Agent"])
+        context = await browser.new_context(
+            user_agent=HEADERS["User-Agent"],
+            proxy={"server": f"http://127.0.0.1:{proxy_port}", "username": token, "password": "agentlens"},
+        )
+        page = await context.new_page()
+        # Routes run newest first: `guard` sees every request, then falls back
+        # to the asset filter.
+        await page.route("**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,css}", lambda r: r.abort())
+        await page.route("**/*", guard)
         try:
-            await page.route("**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,css}", lambda r: r.abort())
             await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-            await page.wait_for_timeout(2000)
-            html = await page.content()
-        finally:
-            await page.close()
+        except Exception as exc:
+            if verdicts.refused:
+                raise BlockedTarget(verdicts.refused[0]) from exc
+            raise
+        # A refused plain-http hop shows the proxy's 403 page instead of failing.
+        reason = verdicts.refusal(page.url) if page.url.startswith(("http:", "https:")) else None
+        if reason:
+            raise BlockedTarget(reason)
+        await page.wait_for_timeout(2000)
+        html = await page.content()
         return html, int((time.time() - t0) * 1000)
+    except BlockedTarget:
+        raise
     except Exception as e:
         logger.warning(f"Browser fetch failed for {url}: {e}")
         return "<html><body>Browser extraction failed</body></html>", 0
+    finally:
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                pass
+        if token is not None:
+            BROWSER_PROXY.close_session(token)
 
 # --- Shared Parsing Helper ---
 
@@ -852,8 +918,12 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
     # tools — a prompt injection can name the next URL. Restricting the target
     # is the fix; authentication would not be, since the agents are legitimate
     # callers holding valid credentials.
+    #
+    # This first check is a fast refusal. It runs before the cache lookup, so a
+    # cached entry is never served for a URL the guard refuses now. The fetches
+    # below vet again, per redirect hop, and pin the address (guarded_get).
     try:
-        check_url(url)
+        vetted = await asyncio.to_thread(check_url, url)
     except BlockedTarget as exc:
         return {"source": url, "error": f"Blocked: {exc}", "status_code": 403}
 
@@ -861,6 +931,17 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
     cached = RESPONSE_CACHE.get(url, max_tokens, include_links, include_actions)
     if cached:
         return cached
+
+    try:
+        return await _fetch_and_parse(url, max_tokens, include_links, include_actions, force_browser, vetted)
+    except BlockedTarget as exc:
+        # A redirect hop, the browser's navigation, or a PDF/oEmbed fetch was
+        # refused. Not cached.
+        return {"source": url, "error": f"Blocked: {exc}", "status_code": 403}
+
+async def _fetch_and_parse(url: str, max_tokens: int, include_links: bool, include_actions: bool,
+                           force_browser: bool, vetted: Dict[str, List[str]]) -> dict:
+    parsed_url = urlparse(url)
 
     # --- Self-fetching handlers (bypass the HTML fetch + soup pipeline) ---
     # These source their own content, so dispatch by URL before any httpx call.
@@ -871,7 +952,7 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
                                       max_tokens, include_links, include_actions)
     if PDF_PATTERN.matches(url, None):
         t0 = time.time()
-        result = await PDF_PATTERN.extract(url, "", None, max_tokens=max_tokens)
+        result = await PDF_PATTERN.extract(url, "", None, max_tokens=max_tokens, vetted=vetted)
         return _finalize_self_fetched(result, url, int((time.time() - t0) * 1000),
                                       max_tokens, include_links, include_actions)
 
@@ -886,13 +967,15 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
     if cached_mode == "browser": force_browser = True
 
     if force_browser:
-        html, fetch_ms = await fetch_browser(url)
+        html, fetch_ms = await fetch_browser(url, vetted)
         render_mode = "browser"
     else:
         t0 = time.time()
         try:
-            resp = await client.get(url)
+            resp = await guarded_get(client, url, vetted=vetted)
             html, status_code, headers_dict = resp.text, resp.status_code, dict(resp.headers)
+        except BlockedTarget:
+            raise
         except Exception as e: return {"source": url, "error": f"Fetch failed: {e}", "status_code": 502}
         fetch_ms = int((time.time() - t0) * 1000)
 
@@ -906,7 +989,7 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
 
         wall_type = detect_walls(html, status_code, headers_dict)
         if wall_type in ["anti_scraping_challenge", "anti_scraping_block"]:
-            html_b, ms_b = await fetch_browser(url)
+            html_b, ms_b = await fetch_browser(url, vetted)
             html, fetch_ms, render_mode = html_b, fetch_ms + ms_b, "browser"
             wall_type = detect_walls(html_b, 200, {})
             SITE_CACHE.set_mode(domain, "browser")
@@ -914,7 +997,7 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
         if not wall_type:
             temp_res = process_html_generic(html, 100)
             if detect_js_wall(html, temp_res):
-                html_b, ms_b = await fetch_browser(url)
+                html_b, ms_b = await fetch_browser(url, vetted)
                 html, fetch_ms, render_mode = html_b, fetch_ms + ms_b, "browser"
                 wall_type = detect_walls(html_b, 200, {})
                 SITE_CACHE.set_mode(domain, "browser")
@@ -947,10 +1030,15 @@ async def _parse_url(url: str, max_tokens: int = 2000, include_links: bool = Tru
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.client = httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=12.0, verify=False)
+    # Pinned client: no automatic redirects (guarded_get follows them, vetting
+    # each hop) and no socket to an address the guard did not vet for the
+    # request in flight. verify=False is unchanged; the TLS server name is still
+    # the hostname, so turning verification on later would work.
+    app.state.client = make_async_client(headers=HEADERS, timeout=12.0, verify=False)
     yield
     await app.state.client.aclose()
     await BROWSER_POOL.close()
+    await BROWSER_PROXY.close()
 
 app = FastAPI(title="AgentLens", version="0.5.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -1040,6 +1128,11 @@ async def agent_manifest(url: str = Query(...), force_browser: bool = False):
         raise HTTPException(status_code=400, detail="Invalid URL: missing scheme or host")
     if parsed_url.scheme not in ("http", "https"):
         raise HTTPException(status_code=400, detail=f"Unsupported URL scheme: {parsed_url.scheme}")
+    # This endpoint had no SSRF check at all before; same rule as /parse.
+    try:
+        vetted = await asyncio.to_thread(check_url, url)
+    except BlockedTarget as exc:
+        raise HTTPException(status_code=403, detail=f"Blocked: {exc}")
 
     domain = parsed_url.netloc
     if "reddit.com" in domain and "old.reddit.com" not in domain:
@@ -1051,14 +1144,19 @@ async def agent_manifest(url: str = Query(...), force_browser: bool = False):
         force_browser = True
 
     if force_browser:
-        html, fetch_ms = await fetch_browser(url)
+        try:
+            html, fetch_ms = await fetch_browser(url, vetted)
+        except BlockedTarget as exc:
+            raise HTTPException(status_code=403, detail=f"Blocked: {exc}")
         render_mode = "browser"
         status_code = 200
     else:
         t0 = time.time()
         try:
-            resp = await app.state.client.get(url)
+            resp = await guarded_get(app.state.client, url, vetted=vetted)
             html, status_code = resp.text, resp.status_code
+        except BlockedTarget as exc:
+            raise HTTPException(status_code=403, detail=f"Blocked: {exc}")
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Fetch failed: {e}")
         fetch_ms = int((time.time() - t0) * 1000)
