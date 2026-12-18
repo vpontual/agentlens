@@ -352,6 +352,7 @@ def _hop(origin_host: str, url: httpx.URL, resolve=None) -> List[str]:
 
 
 async def guarded_get(client: httpx.AsyncClient, url, *, max_redirects: int = MAX_REDIRECTS,
+                      trailing_slash_only: bool = False,
                       vetted: Optional[Dict[str, List[str]]] = None, **kwargs) -> httpx.Response:
     """GET `url`, following at most `max_redirects` redirects, each hop vetted
     and pinned before it is requested. Raises BlockedTarget on a refusal.
@@ -376,7 +377,11 @@ async def guarded_get(client: httpx.AsyncClient, url, *, max_redirects: int = MA
             return resp
         if hop == max_redirects:
             raise RedirectRefused(f"more than {max_redirects} redirects")
-        current = _redirect_target(resp)
+        target = _redirect_target(resp)
+        if trailing_slash_only and (current.query or current.path.endswith("/") or
+                                    str(target) != str(current) + "/"):
+            raise RedirectRefused("Only a canonical trailing slash may follow an HTML refresh")
+        current = target
     raise AssertionError("unreachable")
 
 

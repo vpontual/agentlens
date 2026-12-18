@@ -1,6 +1,6 @@
 # AgentLens
 
-AgentLens reads public pages and returns structured JSON for agents. Version 0.6.0 records the destination after redirects, separates publication and retrieval times, and reports failures and partial reads. See [the extraction contract](docs/reader.md).
+AgentLens reads public pages and returns structured JSON for agents. Version 0.6.1 records the destination after redirects, separates publication and retrieval times, and reports failures and partial reads. See [the extraction contract](docs/reader.md).
 
 ![AgentLens landing page](static/screenshots/landing.png)
 

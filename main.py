@@ -54,6 +54,56 @@ class NoCookies(DefaultCookiePolicy):
         return False
 
 
+class UnreadableRefresh(Exception):
+    """A publisher returned an HTML redirect instead of the requested content."""
+
+
+def immediate_refresh(response):
+    """Recognize explicit immediate HTML navigation, never arbitrary page links."""
+    mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if response.status_code != 200 or mime != "text/html" or b"refresh" not in response.content.lower():
+        return None
+    head = BeautifulSoup(response.text, "lxml").head
+    if not head:
+        return None
+    refresh = [tag for tag in head.find_all("meta")
+               if tag.get("http-equiv", "").strip().lower() == "refresh"
+               and not tag.find_parent(["noscript", "template"])]
+    if not refresh:
+        return None
+    directive = refresh[0].get("content", "").strip()
+    if not re.match(r"^0+(?:\.0+)?\s*(?:;|,|$)", directive):
+        return None
+    match = re.fullmatch(r"""0+(?:\.0+)?\s*;\s*url\s*=\s*(["']?)([^'"\\\x00-\x1f]+)\1""", directive, re.I)
+    if len(refresh) != 1 or head.find("base", href=True) or not match:
+        raise UnreadableRefresh()
+    try:
+        url = response.url.join(match[2].strip())
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise UnreadableRefresh() from exc
+    origin = response.url
+    if (url.userinfo or (url.scheme, url.raw_host, url.port) != (origin.scheme, origin.raw_host, origin.port)
+            or url.raw_path == origin.raw_path):
+        raise UnreadableRefresh()
+    return url
+
+
+async def read_document(client, url, vetted):
+    response = await guarded_get(client, url, vetted=vetted)
+    target = immediate_refresh(response)
+    if target is not None:
+        # Do not start a new allowance for a host reached via HTTP redirects.
+        if target.raw_host != httpx.URL(url).raw_host:
+            raise UnreadableRefresh()
+        # Some static publishers canonicalize directory URLs after their
+        # HTML redirect. Only the identical destination plus "/" may follow.
+        response = await guarded_get(client, target, vetted=vetted, max_redirects=1, trailing_slash_only=True)
+        if immediate_refresh(response) is not None:
+            raise UnreadableRefresh()
+        response.extensions["html_refresh"] = True
+    return response
+
+
 class BrowserFailure(Exception):
     pass
 
@@ -1052,9 +1102,13 @@ async def _fetch_and_parse(url: str, max_tokens: int, include_links: bool, inclu
     else:
         t0 = time.time()
         try:
-            resp = await guarded_get(client, url, vetted=vetted)
+            resp = await read_document(client, url, vetted)
             final_url = str(resp.url)
             html, status_code, headers_dict = resp.text, resp.status_code, dict(resp.headers)
+            if resp.extensions.get("html_refresh"):
+                headers_dict["cache-control"] = "no-store"
+        except UnreadableRefresh:
+            return {"source": url, "status_code": 502, "error": "Unresolved HTML redirect"}
         except BlockedTarget:
             raise
         except Exception as e: return {"source": url, "error": f"Fetch failed: {e}", "status_code": 502}
@@ -1074,7 +1128,8 @@ async def _fetch_and_parse(url: str, max_tokens: int, include_links: bool, inclu
         if status_code == 200 and not wall_type and len(html) > 50_000:
             preview = await asyncio.to_thread(process_html_generic, html, 100)
             if detect_js_wall(html, preview):
-                html, ms_b, final_url, status_code = await fetch_browser(url, vetted)
+                browser_url = final_url if resp.extensions.get("html_refresh") else url
+                html, ms_b, final_url, status_code = await fetch_browser(browser_url, vetted)
                 fetch_ms += ms_b
                 render_mode = "browser"
                 wall_type = detect_walls(html, status_code, {})
@@ -1139,7 +1194,7 @@ async def lifespan(app: FastAPI):
     await BROWSER_POOL.close()
     await BROWSER_PROXY.close()
 
-app = FastAPI(title="AgentLens", version="0.6.0", lifespan=lifespan)
+app = FastAPI(title="AgentLens", version="0.6.1", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 @app.get("/instructions", response_class=PlainTextResponse)
@@ -1233,8 +1288,10 @@ async def agent_manifest(url: str = Query(...), force_browser: bool = False):
     else:
         t0 = time.time()
         try:
-            resp = await guarded_get(app.state.client, url, vetted=vetted)
+            resp = await read_document(app.state.client, url, vetted)
             html, status_code, url = resp.text, resp.status_code, str(resp.url)
+        except UnreadableRefresh:
+            raise HTTPException(status_code=502, detail="Unresolved HTML redirect")
         except BlockedTarget as exc:
             raise HTTPException(status_code=403, detail=f"Blocked: {exc}")
         except Exception as e:
@@ -1269,7 +1326,7 @@ async def clear_cache():
     return {"status": "cache cleared"}
 
 @app.get("/health")
-async def health(): return {"status": "ok", "version": "0.6.0"}
+async def health(): return {"status": "ok", "version": "0.6.1"}
 
 @app.get("/", response_class=HTMLResponse)
 async def ui():

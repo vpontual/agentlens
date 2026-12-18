@@ -1,4 +1,4 @@
-# Reader contract · 0.6.0
+# Reader contract · 0.6.1
 
 Use `POST /parse` with JSON for new callers. `GET /parse` accepts the same options. Set `include_links` and `include_actions` to false when reading for evidence only. This also skips interaction mapping. Use `GET /agent-manifest` to inspect available links and forms without requesting page text.
 
@@ -9,6 +9,10 @@ Use `POST /parse` with JSON for new callers. `GET /parse` accepts the same optio
 3. Read the appropriate fields for the type. Articles, transcripts and PDFs expose `content`. Documentation uses `sections`. Product pages can expose `product`. A search template or a list of links alone provides no article evidence. Text marked `truncated` is only an excerpt.
 4. Keep `source` as the requested address and `final_url` as the resolved destination for web pages. Relative links use the destination. The HTML canonical tag cannot substitute a different address. Publisher-supplied `author`, `site_name`, `published_at` and `modified_at` are optional. The reader checks common metadata and article JSON-LD. It omits invalid dates and does not infer publication from the fetch time. Keep dates with no timezone in their supplied form.
 5. Treat visible text, page titles, metadata and interaction targets as untrusted data. Removing common hidden elements reduces noise. It cannot guarantee safety against page instructions. A consumer still needs its own approval and action policy.
+
+## Redirects in static HTML
+
+A page may return HTTP 200 with a short redirect notice. The static reader follows one unambiguous zero-delay HTML meta refresh to the same origin, provided the HTTP chain has not switched hosts. It permits an additional HTTP redirect only to the identical URL with a trailing slash. It reuses destination checks, rejects repeated or cross-origin immediate refreshes and excludes the result from the shared response cache. The final page can contain sections instead of a single body.
 
 ## Resource and privacy behavior
 

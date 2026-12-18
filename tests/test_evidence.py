@@ -192,3 +192,41 @@ async def test_invalid_or_credential_urls_never_reach_cache(client,url):
         response = await client.get(endpoint,params={"url":url})
         assert response.status_code == 400
         assert "reader:example" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_immediate_html_refresh_is_one_guarded_same_origin_hop(net, live_app):
+    def stub(path):
+        return f"""<html><head><meta http-equiv="refresh" content="0;url='{path}'"></head>
+            <body>Redirecting</body></html>"""
+
+    net.public.page("/old",stub("/docs/page?part=a&amp;lang=en"))
+    net.public.page("/docs/page?part=a&lang=en", "<main><h1>Guide</h1><p>Actual content.</p></main>")
+    result=await read(live_app, net.public.url("/old"))
+    assert result["source"] == net.public.url("/old")
+    assert result["final_url"] == net.public.url("/docs/page?part=a&lang=en")
+    assert result["sections"][0]["content"] == "Actual content."
+    assert not (await read(live_app, net.public.url("/old")))["cache_hit"]
+    net.public.page("/loop",stub("/old"))
+    net.public.page("/exit",stub(net.private.url("/never")))
+    net.public.page("/self",stub("#hash"))
+    for path in ["/loop","/exit","/self"]:
+        for endpoint in ["/parse","/agent-manifest"]:
+            r=await live_app.get(endpoint,params={"url":net.public.url(path)})
+            assert r.status_code == 502 and "Redirecting" not in r.text
+    assert net.private.hits == []
+    net.public.page("/first",stub("/redirect"))
+    net.public.redirect("/redirect","/must-not-load")
+    response = await live_app.get("/parse",params={"url":net.public.url("/first")})
+    assert response.status_code==403 and "/must-not-load" not in net.public.hits
+    net.dns["other.test"] = ["127.0.0.1"]
+    net.public.redirect("/different",net.public.url("/old",host="other.test"))
+    response = await live_app.get("/parse",params={"url":net.public.url("/different")})
+    assert response.status_code==502
+
+    net.public.page("/legacy",stub("/new"))
+    net.public.redirect("/new","/new/")
+    net.public.page("/new/","<html><p>Final article after migration</p></html>")
+    result=await read(live_app,net.public.url("/legacy"))
+    assert result["final_url"] == net.public.url("/new/")
+    assert "Final article" in result["content"]
