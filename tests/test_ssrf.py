@@ -361,7 +361,7 @@ async def test_browser_does_not_follow_redirect_or_load_subresource_inside(net, 
         net.public.page("/page", HTML.format(t="public page").replace(
             "</body>", f'<img src="{net.private.url("/pixel.png")}"><script src="{net.private.url("/x.js")}"></script></body>'))
 
-        html, _ = await main.fetch_browser(net.public.url("/page"))
+        html, *_ = await main.fetch_browser(net.public.url("/page"))
         assert "public page" in html  # positive control: the browser works
         with pytest.raises(ssrf_guard.BlockedTarget):
             await main.fetch_browser(net.public.url("/go"))
@@ -375,7 +375,7 @@ async def test_browser_rebinding_is_pinned(net, real_browser):
     try:
         net.dns["rebind.test"] = [PUBLIC_IP, PRIVATE_IP, PRIVATE_IP]
         net.public.page("/", HTML.format(t="public side"))
-        html, _ = await main.fetch_browser(f"http://rebind.test:{net.public.port}/")
+        html, *_ = await main.fetch_browser(f"http://rebind.test:{net.public.port}/")
         assert "public side" in html
         assert net.lookups["rebind.test"] == 1
     finally:

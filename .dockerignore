@@ -9,3 +9,5 @@ site_cache.json
 static/screenshots/
 tests/
 benchmark*.py
+.env
+.env.*

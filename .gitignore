@@ -14,3 +14,5 @@ GEMINI.md
 
 # Runtime
 site_cache.json
+.env
+.env.*

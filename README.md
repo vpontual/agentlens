@@ -1,19 +1,14 @@
 # AgentLens
 
-A local proxy that converts any URL into structured, token-efficient JSON for LLM agents.
+AgentLens reads public pages and returns structured JSON for agents. Version 0.6.0 records the destination after redirects, separates publication and retrieval times, and reports failures and partial reads. See [the extraction contract](docs/reader.md).
 
 ![AgentLens landing page](static/screenshots/landing.png)
 
-Modern websites are built for human eyes — nested `<div>` tags, scripts, ads, navigation, footers. For a CLI agent trying to read or interact with a page, this is thousands of tokens of noise. AgentLens strips all of it and returns clean Markdown content plus an extracted interaction schema (forms, buttons, links) that an agent can act on directly.
+## Supported pages
 
-## v0.5.0: Pattern-First Extraction with Quality Gates
-AgentLens identifies structural patterns and applies extraction quality gates:
-- **Thread Pattern**: Optimized for Reddit, Stack Overflow, and forums. Returns a flat-tree of comments with parent-ID references.
-- **Documentation Pattern**: Chunks long-form docs (MDN, Python Docs) into logical sections by header, including tables. Cap: 50 sections.
-- **Article Pattern**: High-fidelity extraction using `trafilatura` for news and blogs, with a quality gate that falls back to markdownify when trafilatura captures < 1% of large pages.
-- **SERP Pattern**: Extracts Google/Bing search results into clean lists.
-- **E-commerce Pattern**: Detects products via JSON-LD and structural signals, extracts price/SKU/availability.
-- **Search Pattern**: Identifies internal search forms and provides a `search_template` URL.
+- Documentation is grouped by heading with nested lists and tables counted once. The text budget and 50-section limit both apply.
+- Articles use Trafilatura with a visible-body Markdown fallback when extraction fails or produces too little text.
+- Product pages, search results, search forms and discussions can return specialized fields. PDFs and video transcripts use separate readers.
 
 ## Quick start
 
@@ -22,7 +17,7 @@ AgentLens identifies structural patterns and applies extraction quality gates:
 docker run -p 7001:7001 agentlens
 
 # Or from source
-git clone https://github.com/vpontual/agentlens && cd agentlens
+git clone git@github.com:vpontual/agentlens.git && cd agentlens
 pip install -r requirements.txt
 python -m playwright install chromium
 uvicorn main:app --host 0.0.0.0 --port 7001
@@ -33,22 +28,28 @@ uvicorn main:app --host 0.0.0.0 --port 7001
 ### Parse a URL (`/parse`)
 
 ```bash
-# GET
-curl "http://localhost:7001/parse?url=https://example.com"
+# POST keeps the requested URL out of the request path
+curl -X POST http://localhost:7001/parse -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","max_tokens":1000,"include_links":false,"include_actions":false}'
 ```
 
-**Response Schema**
+**Example article response**
 ```json
 {
   "source": "https://example.com",
-  "type": "article | thread | documentation | serp | ecommerce | search_config",
+  "final_url": "https://example.com/",
+  "status_code": 200,
+  "retrieved_at": "2026-12-18T20:00:00+00:00",
+  "cache_hit": false,
+  "truncated": false,
+  "type": "article",
   "title": "Example Domain",
-  "content": "# Markdown content here...",
-  "token_estimate": 41,
-  "render_mode": "static | browser",
-  "actions": [ { "type": "form", "action": "...", "fields": [...] } ],
-  "links": [ { "text": "...", "href": "..." } ],
-  "agent_hint": "Page: Example | Type: article | Actions: 5"
+  "content": "This domain is for use in documentation examples.",
+  "token_estimate": 12,
+  "render_mode": "static",
+  "actions": [],
+  "links": [],
+  "agent_hint": "Page: Example Domain | Type: article | Actions: 0"
 }
 ```
 
@@ -101,7 +102,7 @@ If your model supports tool calling, use this schema:
 
 ### 3. System Prompt Injection
 For models without native tool support:
-> "You have access to a web proxy at `http://localhost:7001/parse?url={URL}`. It returns structured JSON. Use `force_browser=true` if you encounter a blank page or a paywall."
+> "You have access to a web proxy at `http://localhost:7001/parse?url={URL}`. It returns structured JSON. Check the returned status and content warnings. Use `force_browser=true` only for permitted pages that require JavaScript."
 
 
 ## Testing
